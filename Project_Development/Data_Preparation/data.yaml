@@ -1,0 +1,13 @@
+path: /content/drive/MyDrive/VisDrone_Vehicles
+train: images/train
+val: images/val
+test: images/test-dev
+nc: 7
+names:
+  0: car
+  1: van
+  2: truck
+  3: tricycle
+  4: awning-tricycle
+  5: bus
+  6: motor
