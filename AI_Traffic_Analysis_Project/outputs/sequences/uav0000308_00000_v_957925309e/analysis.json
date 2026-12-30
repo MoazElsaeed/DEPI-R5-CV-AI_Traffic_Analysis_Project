@@ -1,0 +1,17 @@
+{
+    "source_video": "uav0000308_00000_v (230 images)",
+    "analyzed_frames": 230,
+    "fps": 25.0,
+    "width": 1904,
+    "height": 1070,
+    "detector": "YOLO11s",
+    "tracker": "BoT-SORT",
+    "classification": "Majority Voting",
+    "traffic_levels": [
+        "Low",
+        "Medium",
+        "High"
+    ],
+    "source_type": "image_sequence",
+    "source_images": 230
+}

@@ -1,6 +1,6 @@
-
 import streamlit as st
 import pandas as pd
+import altair as alt
 import numpy as np
 import cv2
 import re
@@ -23,8 +23,6 @@ VIDEO_PATH = OUTPUT_DIR / "Professional_Analysis_H264.mp4"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
-
-
 st.set_page_config(
     page_title="AI Traffic Intelligence",
     page_icon="🚦",
@@ -41,14 +39,23 @@ CSV_PATHS = {
 }
 
 
-@st.cache_data
+def find_dashboard_dir():
+    """Use outputs/ if complete, otherwise the newest complete saved analysis."""
+    candidates = list(OUTPUT_DIR.glob("*_analysis")) + list(OUTPUT_DIR.glob("sequences/*"))
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for folder in [OUTPUT_DIR] + candidates:
+        if all((folder / path.name).exists() for path in CSV_PATHS.values()):
+            return folder
+    return None
+
+
 def load_dashboard_data():
-    missing = [name for name, path in CSV_PATHS.items() if not path.exists()]
-    if missing:
-        return None, missing
+    folder = find_dashboard_dir()
+    if folder is None:
+        return None, list(CSV_PATHS)
 
     data = {
-        name: pd.read_csv(path)
+        name: pd.read_csv(folder / path.name)
         for name, path in CSV_PATHS.items()
     }
 
@@ -67,7 +74,7 @@ def load_dashboard_data():
 
     return data, []
 
-PAGES = ["Dashboard", "Existing sequence or video", "Upload New Video"]
+PAGES = ["Dashboard", "Existing sequence or video", "Upload New Video", "Upload Sequence Folder"]
 
 if "page" not in st.session_state:
     st.session_state.page = "Dashboard"
@@ -102,7 +109,7 @@ DESIGN = {
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def load_yolo_model(model_path_string):
     from ultralytics import YOLO
     return YOLO(model_path_string)
@@ -179,24 +186,25 @@ def draw_professional_frame(frame, frame_number, detections, stable_classes,
     return canvas
 
 
-def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
-    """Run YOLO11s + BoT-SORT, majority voting, feature extraction and video rendering."""
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError(
-            f"YOLO model was not found: {MODEL_PATH}. Place best.pt inside the project Models folder."
-        )
+def hide_old_content():
+    """Stop faded elements of the previous run from leaving a long empty scroll."""
+    st.markdown(
+        '<style>[data-stale="true"], [data-testid="stMain"] [class*="st-key-card_"] '
+        '{ display:none !important; }</style>',
+        unsafe_allow_html=True,
+    )
 
-    if not TRACKER_PATH.exists():
-        raise FileNotFoundError(
-            f"BoT-SORT configuration was not found: {TRACKER_PATH}. "
-            "Place botsort.yaml inside the project's Tracking folder."
-        )
 
-    model = load_yolo_model(str(MODEL_PATH))
-    class_names = model.names
-    if isinstance(class_names, list):
-        class_names = dict(enumerate(class_names))
+def remove_file(path):
+    """Delete a temporary video; a locked file must not fail the analysis."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
+
+def track_video(model, class_names, video_path, progress_bar, status_box):
+    """First pass: detect and track the vehicles in every frame."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError("Could not open the uploaded video.")
@@ -281,6 +289,12 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
             "vehicles and that MODEL_PATH points to the trained vehicle model."
         )
 
+    return records, frame_detection_map, class_votes, track_frames, track_centers, frame_index, fps, width, height
+
+
+def build_tables(records, frame_detection_map, class_votes, track_frames, track_centers,
+                 frame_index, fps, run_dir):
+    """Majority voting, feature extraction and CSV export."""
     # Majority voting: ties are resolved alphabetically, matching the existing workflow.
     stable_classes = {}
     voting_rows = []
@@ -357,6 +371,12 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
     counts_df.to_csv(run_dir / "vehicle_count_stable.csv", index=False)
     voting_df.to_csv(run_dir / "class_voting.csv", index=False)
 
+    return stable_classes, dwell_times, tracking_df, tracks_df, paths_df, counts_df, voting_df
+
+
+def render_video(video_path, run_dir, frame_detection_map, stable_classes, counts_df,
+                 dwell_times, frame_index, fps, width, height, progress_bar):
+    """Second pass: draw the annotated MP4V video."""
     # Render a second pass so every box uses its final majority-voted class.
     cap = cv2.VideoCapture(str(video_path))
     output_video = run_dir / "Professional_Analysis.mp4"
@@ -398,7 +418,7 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
                 frame_number=render_frame,
                 detections=detections,
                 stable_classes=stable_classes,
-                trails=trails,
+                trails=trails if st.session_state.get("show_trails", True) else {},
                 vehicle_count=int(count_row["vehicle_count"]),
                 congestion=str(count_row["congestion_level"]),
                 dwell_times=dwell_times,
@@ -414,6 +434,11 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
         cap.release()
         writer.release()
 
+    return output_video
+
+
+def convert_to_h264(run_dir, output_video):
+    """Convert the MP4V video to browser-friendly H.264."""
     # Always convert MP4V to browser-compatible H.264 (required by many browsers).
     # Use system FFmpeg when available, otherwise use the FFmpeg bundled with
     # imageio-ffmpeg. This avoids silently returning an MP4V file that may not play.
@@ -444,7 +469,39 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
         error_tail = conversion.stderr[-2000:] if conversion.stderr else "No FFmpeg error details."
         raise RuntimeError(f"H.264 conversion failed:\n{error_tail}")
 
+    remove_file(output_video)  # the MP4V copy is only an intermediate
     output_video = h264_video
+
+    return output_video
+
+
+def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
+    """Run YOLO11s + BoT-SORT, majority voting, feature extraction and video rendering."""
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"YOLO model was not found: {MODEL_PATH}. Place best.pt inside the project Models folder."
+        )
+
+    if not TRACKER_PATH.exists():
+        raise FileNotFoundError(
+            f"BoT-SORT configuration was not found: {TRACKER_PATH}. "
+            "Place botsort.yaml inside the project's Tracking folder."
+        )
+
+    model = load_yolo_model(str(MODEL_PATH))
+    class_names = model.names
+    if isinstance(class_names, list):
+        class_names = dict(enumerate(class_names))
+
+    (records, frame_detection_map, class_votes, track_frames, track_centers, frame_index, fps, width, height) = track_video(
+        model, class_names, video_path, progress_bar, status_box)
+    (stable_classes, dwell_times, tracking_df, tracks_df, paths_df, counts_df, voting_df) = build_tables(
+        records, frame_detection_map, class_votes, track_frames, track_centers,
+        frame_index, fps, run_dir)
+    output_video = render_video(
+        video_path, run_dir, frame_detection_map, stable_classes, counts_df,
+        dwell_times, frame_index, fps, width, height, progress_bar)
+    output_video = convert_to_h264(run_dir, output_video)
 
     metadata = {
         "source_video": Path(video_path).name,
@@ -471,17 +528,6 @@ def analyze_uploaded_video(video_path, run_dir, progress_bar, status_box):
         "frames": frame_index,
         "width": width,
         "height": height,
-    }
-
-
-def sequence_result_files(result_dir):
-    """Return the result-file paths for one saved analysis."""
-    return {
-        "tracking": result_dir / "tracking_points_stable.csv",
-        "tracks": result_dir / "track_summary_stable.csv",
-        "paths": result_dir / "path_history_stable.csv",
-        "counts": result_dir / "vehicle_count_stable.csv",
-        "voting": result_dir / "class_voting.csv",
     }
 
 
@@ -535,58 +581,6 @@ def discover_saved_sequences():
         }
 
     return sequences
-
-
-def load_sequence_metrics(result_dir):
-    """Load metrics for the selected sequence without using the legacy cache."""
-    files = sequence_result_files(result_dir)
-    missing = [name for name, path in files.items() if not path.exists()]
-    if missing:
-        return None, missing
-    data = {name: pd.read_csv(path) for name, path in files.items()}
-    return data, []
-
-
-def process_uploaded_sequence(uploaded_file):
-    """Persist and automatically analyze a newly uploaded sequence exactly once."""
-    file_bytes = uploaded_file.getvalue()
-    digest = hashlib.sha256(file_bytes).hexdigest()
-    run_name = safe_filename(uploaded_file.name)
-    run_dir = OUTPUT_DIR / "sequences" / f"{run_name}_{digest[:10]}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    input_video_path = run_dir / (
-        f"original_{run_name}{Path(uploaded_file.name).suffix.lower()}"
-    )
-
-    # Preserve the original upload; never overwrite an existing source file.
-    if not input_video_path.exists():
-        input_video_path.write_bytes(file_bytes)
-
-    required_outputs = [
-        run_dir / "Professional_Analysis_H264.mp4",
-        run_dir / "tracking_points_stable.csv",
-        run_dir / "track_summary_stable.csv",
-        run_dir / "path_history_stable.csv",
-        run_dir / "vehicle_count_stable.csv",
-        run_dir / "class_voting.csv",
-        run_dir / "analysis.json",
-    ]
-    if not all(path.exists() and path.stat().st_size > 0 for path in required_outputs):
-        progress = st.progress(0, text="Preparing sequence...")
-        status = st.empty()
-        status.info("Loading YOLO11s and starting BoT-SORT tracking...")
-        analyze_uploaded_video(input_video_path, run_dir, progress, status)
-        progress.progress(1.0, text="Sequence analysis completed.")
-        status.success("Sequence analyzed and saved successfully.")
-
-    return {
-        "video": run_dir / "Professional_Analysis_H264.mp4",
-        "result_dir": run_dir,
-        "source_name": uploaded_file.name,
-        "digest": digest,
-    }
-
 
 
 def natural_sort_key(value):
@@ -684,7 +678,10 @@ def process_uploaded_image_sequence(uploaded_files):
             raise RuntimeError("The temporary sequence video could not be created.")
 
         status.info("Running YOLO11s detection and BoT-SORT tracking...")
-        analyze_uploaded_video(input_video_path, run_dir, progress, status)
+        try:
+            analyze_uploaded_video(input_video_path, run_dir, progress, status)
+        finally:
+            remove_file(input_video_path)
         progress.progress(1.0, text="Sequence analysis completed.")
         status.success("Image sequence analyzed and saved successfully.")
 
@@ -707,290 +704,376 @@ def process_uploaded_image_sequence(uploaded_files):
     }
 
 
-
 # ==========================================
-# LIGHT UI
+# THEMED UI (Light / Dark)
 # ==========================================
 
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
+# A plain session key (not tied to a widget) keeps the choice across pages.
+if "dark_mode" not in st.session_state:
+    st.session_state.dark_mode = False
 
-:root {
-    --ink: #14213D;
-    --ink-soft: #5B6B82;
-    --paper: #F4F6F8;
-    --surface: #FFFFFF;
-    --line: #DDE3EA;
-    --accent: #0B6E99;
-    --accent-dark: #095A7E;
-    --accent-tint: #E6F2F7;
-    --free: #1F9D55;
-    --moderate: #E8A317;
-    --heavy: #D64545;
+
+def toggle_theme():
+    st.session_state.dark_mode = not st.session_state.dark_mode
+
+
+THEMES = {
+    False: {"ink": "#111533", "soft": "#5A6285", "paper": "#F4F6FD", "surface": "#FFFFFF",
+            "line": "#DFE3F4", "accent": "#4F46E5", "accent2": "#0891B2",
+            "on-accent": "#FFFFFF", "tint": "#ECEBFF", "side": "#FFFFFF", "scheme": "light"},
+    True: {"ink": "#EDF1FF", "soft": "#A3AFD6", "paper": "#0F162E", "surface": "#19223F",
+           "line": "#2F3C6B", "accent": "#8B93FF", "accent2": "#2DD4EF",
+           "on-accent": "#0B1024", "tint": "#242E5C", "side": "#141C37", "scheme": "dark"},
 }
+theme = THEMES[st.session_state.dark_mode]
 
-html, body, [class*="css"], .stApp {
-    font-family: 'IBM Plex Sans', 'Segoe UI', sans-serif;
+theme_vars = ":root{" + "".join(
+    f"--{name}:{value};" for name, value in theme.items() if name != "scheme"
+) + f"color-scheme:{theme['scheme']};}}"
+
+st.markdown("<style>" + theme_vars + """
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
+
+/* ---------- 1. Base and typography ---------- */
+html, body, .stApp, button, input { font-family:'IBM Plex Sans','Segoe UI',sans-serif; }
+.stApp { color:var(--ink); background:
+    radial-gradient(900px 500px at 90% -5%, color-mix(in srgb,var(--accent) 16%,transparent), transparent 70%),
+    radial-gradient(700px 500px at 15% 105%, color-mix(in srgb,var(--accent2) 11%,transparent), transparent 70%),
+    var(--paper); }
+h1, h2, h3, h4, h5, .stApp p, .stApp li, .stApp label, [data-testid="stWidgetLabel"] *,
+.stApp [data-testid="stMarkdownContainer"],
+.stApp [data-testid="stMarkdownContainer"] :is(div,p,span,strong,li,h1,h2,h3,h4,h5),
+.stApp [data-testid="stHeading"] * { color:var(--ink); }
+h1, h2, h3, h4, .hero-title, .section-heading, .feature-title, .brand-name,
+[data-testid="stMetricValue"] * { font-family:'Space Grotesk','IBM Plex Sans',sans-serif !important; }
+[data-testid="stCaptionContainer"] p { color:var(--soft); }
+.stApp :is(.hero-subtitle,.section-note,.feature-description,.brand-tag,.start-text),
+.stApp .spec-row span:first-child { color:var(--soft) !important; }
+hr { border-color:var(--line); }
+footer { visibility:hidden; }
+
+/* ---------- 2. Layout and top bar ---------- */
+.block-container { padding-top:3.5rem; }
+.block-container, [data-testid="stMainBlockContainer"] {
+    max-width:1180px !important; margin-left:0 !important; margin-right:auto !important;
+    padding-left:1.75rem !important; padding-right:1.75rem !important; padding-bottom:5rem !important; }
+@media (min-width:768px) {
+    .block-container, [data-testid="stMainBlockContainer"] {
+        max-width:1396px !important; margin-left:auto !important;
+        padding-left:3rem !important; padding-right:3rem !important; }
 }
+[data-testid="stHeader"] { background:color-mix(in srgb,var(--paper) 92%,transparent);
+    border-bottom:1px solid var(--line); }
+[data-testid="stHeader"] * { color:var(--ink); }
+.st-key-theme_toggle { position:fixed; top:.65rem; right:15rem; z-index:1000001; width:auto !important; }
 
-.stApp {
-    background: var(--paper);
-    color: var(--ink);
-}
+/* ---------- 3. Sidebar ---------- */
+[data-testid="stSidebar"] { background:var(--side); border-right:1px solid var(--line); }
+[data-testid="stSidebar"] [role="radiogroup"] { gap:8px; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    width:100%; margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:14px; }
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background:var(--tint); border-color:var(--accent); }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+    background:linear-gradient(95deg,var(--tint),transparent); border-color:var(--accent);
+    box-shadow:0 0 18px -7px var(--accent); }
+/* hide the radio circles */
+[data-testid="stSidebar"] [role="radiogroup"] label > div:first-of-type:not(:has([data-testid="stMarkdownContainer"])),
+[data-testid="stSidebar"] [role="radiogroup"] label > div > div:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) { display:none; }
+[data-testid="stSidebar"] hr { display:block; height:0; margin:18px 0; opacity:1; background:none !important;
+    border:0 !important; border-top:1px solid var(--line) !important; }
+.brand { display:flex; align-items:center; gap:10px; }
+.brand-mark { font-size:20px; padding:4px 7px; border-radius:9px; background:var(--tint); }
+.brand-name { font-size:17px; font-weight:700; }
+.brand-tag { font-size:12.5px; margin-top:6px; }
+.spec-card { border:1px solid var(--line); border-radius:16px; padding:4px 14px; background:var(--surface); }
+.spec-row { display:flex; justify-content:space-between; padding:8px 0;
+    border-bottom:1px solid var(--line); font-size:13.5px; }
+.spec-row span:last-child { color:var(--accent); font-weight:600; }
+.spec-card .spec-row:last-child { border-bottom:0; }
 
-[data-testid="stHeader"] {
-    background: rgba(244, 246, 248, 0.92);
-}
+/* ---------- 4. Page header ---------- */
+.hero { position:relative; overflow:hidden; margin-bottom:24px; padding:40px 36px; border-radius:24px;
+    border:1px solid var(--line); background:linear-gradient(125deg,var(--surface) 35%,var(--tint)); }
+.hero::before { content:""; position:absolute; left:0; top:0; bottom:0; width:6px;
+    background:linear-gradient(to bottom,#D64545 0 33.3%,#E8A317 33.3% 66.6%,#1F9D55 66.6% 100%); }
+.hero-title { margin-bottom:6px; font-size:clamp(28px,3.6vw,44px); font-weight:700; line-height:1.15;
+    letter-spacing:-.03em; background:linear-gradient(90deg,var(--ink) 30%,var(--accent),var(--accent2));
+    -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; }
+.hero-subtitle { margin-bottom:18px; }
+.legend { display:flex; flex-wrap:wrap; gap:18px; font-size:13px; }
+.pill { display:inline-flex; align-items:center; gap:7px; padding:5px 13px;
+    border:1px solid var(--line); border-radius:99px; background:var(--surface); }
+.dot { width:10px; height:10px; border-radius:50%; }
+.dot.free { background:#1F9D55; }
+.dot.moderate { background:#E8A317; }
+.dot.heavy { background:#D64545; }
 
-[data-testid="stSidebar"] {
-    background: var(--surface);
-    border-right: 1px solid var(--line);
-}
+/* ---------- 5. Sections, cards and metrics ---------- */
+.section-heading { font-size:21px; font-weight:650; margin:26px 0 12px; }
+.section-note { font-size:14px; margin:-6px 0 16px; }
+.feature-card, [class*="st-key-card_"], [data-testid="stMetric"] {
+    border:1px solid var(--line) !important; border-radius:20px;
+    background:color-mix(in srgb,var(--surface) 88%,transparent);
+    box-shadow:0 14px 36px -24px color-mix(in srgb,var(--accent) 65%,transparent); }
+.feature-card:hover, [data-testid="stMetric"]:hover { border-color:var(--accent) !important; }
+.feature-card { padding:22px; min-height:200px; }
+.feature-icon { display:grid; place-items:center; width:42px; height:42px; margin-bottom:12px; font-size:22px;
+    border:1px solid var(--line); border-radius:14px; background:var(--tint); }
+.feature-title { font-size:17px; font-weight:650; margin-bottom:5px; }
+.feature-description { font-size:13.5px; }
+.start-title { font-family:'Space Grotesk',sans-serif; font-size:22px; font-weight:700; line-height:1.3; min-height:60px; }
+.start-text { font-size:14.5px; line-height:1.6; min-height:72px; }
+[data-testid="stMetric"] { padding:16px; }
+[data-testid="stMetricLabel"] * { color:var(--soft) !important; }
+[data-testid="stMetricValue"] * { color:var(--accent) !important; }
+.st-key-card_trails { margin-top:14px; border-radius:16px; }
+[data-testid="stColumn"] [class*="st-key-card_"] + div,
+[data-testid="stColumn"] [data-testid="stLayoutWrapper"] + [data-testid="stLayoutWrapper"] { margin-top:12px; }
 
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-    max-width: 1400px;
-}
+/* ---------- 6. Buttons ---------- */
+.stButton button, .stDownloadButton button { min-height:44px; height:100%; font-weight:600;
+    color:var(--accent); background:var(--surface); border:1px solid var(--line); border-radius:12px; }
+.stButton button:hover, .stDownloadButton button:hover {
+    color:var(--accent); background:var(--tint); border-color:var(--accent); }
+.stButton button[kind="primary"], .stButton button[data-testid="stBaseButton-primary"] {
+    border:0; color:var(--on-accent); background:linear-gradient(95deg,var(--accent),var(--accent2)); }
+.stDownloadButton button { gap:6px; font-weight:500; color:var(--ink); border-radius:10px; }
+.stDownloadButton button:hover { color:var(--ink); }
+.stDownloadButton [data-testid="stIconMaterial"] { color:var(--accent); font-size:18px; }
+.stApp button p, .stApp button [data-testid="stMarkdownContainer"],
+.stApp button [data-testid="stMarkdownContainer"] * { color:inherit !important; }
+.stApp button:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+.stApp .st-key-theme_toggle button { display:flex; align-items:center; justify-content:center;
+    width:38px; height:38px; min-height:38px; padding:0 !important; line-height:1;
+    background:var(--surface) !important; border:1px solid var(--line) !important; border-radius:50% !important; }
+.stApp .st-key-theme_toggle button:hover { border-color:var(--accent) !important; }
+.st-key-theme_toggle button :is(div,p,span) { display:flex; align-items:center; justify-content:center;
+    margin:0 !important; padding:0 !important; line-height:1 !important; }
 
-h1, h2, h3, h4, h5 {
-    color: var(--ink);
-    letter-spacing: -0.01em;
-}
+/* ---------- 7. File uploader ---------- */
+[data-testid="stFileUploader"] section, [data-testid="stFileUploaderDropzone"] {
+    background:var(--surface); border:1.5px dashed var(--line); border-radius:12px; }
+[data-testid="stFileUploader"] section * { color:var(--ink); }
+[data-testid="stFileUploader"] button { background:var(--tint); border-color:var(--line); }
+[data-testid="stFileUploader"] small, [data-testid="stFileUploaderFile"] * { color:var(--soft); }
+/* keep the long file list clipped inside its box */
+[data-testid="stFileChips"] { position:relative; }
+/* readable file names in both themes */
+[data-testid="stFileChip"] { background:var(--tint) !important; border-color:var(--line) !important; }
+[data-testid="stFileChip"] small { color:var(--soft) !important; }
+[data-testid="stFileChip"] > div:first-child { background:var(--surface) !important; border:1px solid var(--line); }
+[data-testid="stFileChip"] > div:first-child svg { color:var(--accent) !important; }
+[data-testid="stFileChip"] button { background:transparent !important; border:0; }
+[data-testid="stTooltipIcon"] button { background:transparent !important; border:0; }
+[data-testid="stTooltipIcon"] svg { color:var(--soft) !important; stroke:var(--soft) !important; }
 
-/* ---------- Hero ---------- */
+/* ---------- 8. Menus and messages ---------- */
+[data-baseweb="select"] > div, [data-baseweb="popover"] > div, [role="listbox"], [role="option"] {
+    background:var(--surface) !important; color:var(--ink) !important; border-color:var(--line) !important; }
+[data-baseweb="select"] * { color:var(--ink); }
+[data-testid="stSelectbox"] [role="group"] {
+    background:var(--surface) !important; border-color:var(--line) !important; }
+[data-testid="stSelectbox"] :is(input,button,svg) {
+    background:transparent !important; color:var(--ink) !important; -webkit-text-fill-color:var(--ink); }
+[data-testid="stSelectbox"] input::placeholder { color:var(--soft); -webkit-text-fill-color:var(--soft); }
+[data-testid="stTooltipContent"], [role="tooltip"] {
+    background:var(--surface) !important; color:var(--ink) !important; }
+[data-testid="stTooltipContent"] *, [role="tooltip"] * { background:transparent !important; color:var(--ink) !important; }
+[data-testid="stElementToolbar"] *:not(svg):not(path) { background-color:var(--surface) !important; }
+[data-testid="stElementToolbar"] svg { color:var(--ink) !important; }
+[role="option"]:hover, [role="option"][aria-selected="true"] { background:var(--tint) !important; }
+[data-testid="stAlertContainer"] { background:var(--tint); border:1px solid var(--line); }
+[data-testid="stAlertContainer"] *, [data-testid="stSpinner"] * { color:var(--ink); }
+[data-testid="stException"] pre, [data-testid="stException"] code { background:var(--surface); color:var(--ink); }
 
-.hero {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 32px 36px 28px 36px;
-    margin-bottom: 28px;
-    overflow: hidden;
-    box-shadow: 0 1px 2px rgba(20, 33, 61, 0.04),
-                0 8px 24px rgba(20, 33, 61, 0.05);
-}
+""" + ("""
+/* Data tables are drawn on a canvas, so dark mode flips and tints their pixels */
+[data-testid="stDataFrame"] { background:var(--surface); isolation:isolate; border-radius:10px; }
+[data-testid="stDataFrame"] > div { filter:invert(1) hue-rotate(180deg); mix-blend-mode:screen; }
+[data-testid="stDataFrame"] [data-testid="stElementToolbar"] *:not(svg):not(path) {
+    background-color:#C9D3F8 !important; }
+[data-testid="stDataFrame"] [data-testid="stElementToolbar"] svg { color:#111111 !important; }
+""" if st.session_state.dark_mode else "") + """
+</style>""", unsafe_allow_html=True)
 
-.hero::before {
-    content: "";
-    position: absolute;
-    left: 0; top: 0; bottom: 0;
-    width: 6px;
-    background: linear-gradient(
-        to bottom,
-        var(--heavy) 0 33.3%,
-        var(--moderate) 33.3% 66.6%,
-        var(--free) 66.6% 100%
-    );
-}
 
-.hero-title {
-    font-size: 32px;
-    font-weight: 700;
-    color: var(--ink);
-    line-height: 1.2;
-    margin-bottom: 8px;
-}
+_card_ids = iter(range(10_000))
 
-.hero-subtitle {
-    color: var(--ink-soft);
-    font-size: 15.5px;
-    max-width: 62ch;
-    line-height: 1.55;
-    margin-bottom: 22px;
-}
 
-.legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-}
+def card():
+    """Bordered container with a stable class for theming."""
+    return st.container(border=True, key=f"card_{next(_card_ids)}")
 
-.pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 14px;
-    border-radius: 999px;
-    border: 1px solid var(--line);
-    background: var(--paper);
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--ink);
-}
 
-.dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    display: inline-block;
-}
+def insight_charts(counts, tracks):
+    """Distributions stacked on the left, vehicle count per frame on the right."""
+    left, right = st.columns(2, gap="large")
+    with left:
+        with card():
+            st.markdown("#### Traffic level distribution")
+            levels = (counts["congestion_level"].value_counts()
+                      .reindex(["Low", "Medium", "High"], fill_value=0))
+            themed_chart(levels, horizontal=True, height=170)
+        with card():
+            st.markdown("#### Vehicle class distribution")
+            themed_chart(tracks["stable_class"].value_counts(), horizontal=True, height=170)
+    with right:
+        with card():
+            st.markdown("#### Vehicle count per frame")
+            per_frame = counts[["frame", "vehicle_count"]].sort_values("frame").set_index("frame")
+            themed_chart(per_frame, height=455)
 
-.dot.free { background: var(--free); }
-.dot.moderate { background: var(--moderate); }
-.dot.heavy { background: var(--heavy); }
 
-/* ---------- Sections ---------- */
+CSV_LABELS = [
+    ("Tracking Points", "tracking"),
+    ("Track Summary", "tracks"),
+    ("Path History", "paths"),
+    ("Vehicle Counts", "counts"),
+    ("Class Voting", "voting"),
+]
 
-.section-heading {
-    color: var(--ink);
-    font-size: 20px;
-    font-weight: 650;
-    margin: 26px 0 14px 0;
-}
 
-.section-note {
-    color: var(--ink-soft);
-    font-size: 14px;
-    margin: -8px 0 16px 0;
-}
+def csv_download_buttons(result_dir, key_prefix):
+    """One download button for every CSV file that exists in result_dir."""
+    files = [(label, result_dir / CSV_PATHS[name].name)
+             for label, name in CSV_LABELS]
+    files = [(label, path) for label, path in files if path.exists()]
+    if not files:
+        return
+    for column, (label, path) in zip(st.columns(len(files), gap="small"), files):
+        with column:
+            st.download_button(
+                label,
+                data=path.read_bytes(),
+                file_name=path.name,
+                mime="text/csv",
+                icon=":material/download:",
+                key=f"{key_prefix}_{result_dir.name}_{path.name}",
+                width="stretch",
+            )
 
-/* ---------- Pipeline cards ---------- */
 
-.feature-card {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 22px 22px 20px 22px;
-    min-height: 150px;
-    box-shadow: 0 1px 2px rgba(20, 33, 61, 0.04);
-}
+def vehicle_search(result_dir):
+    """Look up one Track ID and show its class, duration and path."""
+    st.markdown('<div class="section-heading">Vehicle search</div>', unsafe_allow_html=True)
+    try:
+        tracks = pd.read_csv(result_dir / "track_summary_stable.csv")
+        points = pd.read_csv(result_dir / "tracking_points_stable.csv")
+        track_id = st.selectbox(
+            "Track ID",
+            sorted(tracks["track_id"].unique().tolist()),
+            index=None,
+            placeholder="Type or choose a Track ID",
+            key=f"search_{result_dir.name}",
+        )
+        if track_id is None:
+            return
 
-.feature-icon {
-    width: 42px;
-    height: 42px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--accent-tint);
-    border-radius: 10px;
-    font-size: 21px;
-    margin-bottom: 14px;
-}
+        vehicle = tracks[tracks["track_id"] == track_id].iloc[0]
+        path = points[points["track_id"] == track_id].sort_values("frame")
+        cols = st.columns(3)
+        cols[0].metric("Class", str(vehicle["stable_class"]).title())
+        cols[1].metric("Duration", f'{vehicle["track_duration_sec"]:.2f} s')
+        cols[2].metric("Frames", f'{path["frame"].min()} - {path["frame"].max()}')
 
-.feature-title {
-    color: var(--ink);
-    font-size: 17px;
-    font-weight: 650;
-    margin-bottom: 5px;
-}
+        xy = next(
+            (pair for pair in [("x", "y"), ("x_center", "y_center"), ("cx", "cy")]
+             if set(pair).issubset(path.columns)),
+            None,
+        )
+        if xy is None:
+            st.info("This result has no position columns, so the path cannot be drawn.")
+            return
 
-.feature-description {
-    color: var(--ink-soft);
-    font-size: 13.5px;
-    line-height: 1.5;
-}
+        data = path[["frame", *xy]].copy()
+        data.columns = ["frame", "x", "y"]
+        base = alt.Chart(data).encode(
+            x=alt.X("x:Q", title="X", scale=alt.Scale(zero=False)),
+            y=alt.Y("y:Q", title="Y", scale=alt.Scale(zero=False, reverse=True)),
+            tooltip=["frame", "x", "y"],
+        )
+        line = base.mark_line(color=theme["accent"], strokeWidth=3).encode(order="frame:Q")
+        ends = data.iloc[[0, -1]].assign(point=["Start", "End"])
+        markers = alt.Chart(ends).mark_point(size=160, filled=True).encode(
+            x="x:Q", y="y:Q",
+            color=alt.Color("point:N", title=None,
+                            scale=alt.Scale(domain=["Start", "End"],
+                                            range=["#1F9D55", "#D64545"])),
+        )
+        chart = (
+            (line + markers)
+            .properties(height=360, background="transparent")
+            .configure_axis(labelColor=theme["soft"], titleColor=theme["soft"],
+                            gridColor=theme["line"])
+            .configure_legend(labelColor=theme["ink"])
+            .configure_view(strokeWidth=0)
+        )
+        st.altair_chart(chart, width="stretch", theme=None)
+    except Exception as error:
+        st.warning(f"Vehicle search is unavailable: {error}")
 
-/* ---------- Containers with border ---------- */
 
-[data-testid="stVerticalBlockBorderWrapper"] {
-    background: var(--surface);
-    border-color: var(--line) !important;
-    border-radius: 12px !important;
-    box-shadow: 0 1px 2px rgba(20, 33, 61, 0.04);
-}
+def show_results(result_dir, key_prefix, caption):
+    """Metrics, charts, vehicle search and CSV buttons of one saved analysis."""
+    try:
+        tracks = pd.read_csv(result_dir / "track_summary_stable.csv")
+        counts = pd.read_csv(result_dir / "vehicle_count_stable.csv")
+        points = pd.read_csv(result_dir / "tracking_points_stable.csv")
+        values = [
+            ("Tracked Vehicles", f"{tracks['track_id'].nunique():,}"),
+            ("Total Detections", f"{len(points):,}"),
+            ("Frames Analyzed", f"{len(counts):,}"),
+            ("Average Vehicles / Frame", f"{counts['vehicle_count'].mean():.2f}"),
+            ("Maximum Vehicles", f"{counts['vehicle_count'].max():,}"),
+            ("Average Track Duration", f"{tracks['track_duration_sec'].mean():.2f} s"),
+        ]
+        columns = st.columns(3, gap="medium") + st.columns(3, gap="medium")
+        for column, (label, value) in zip(columns, values):
+            column.metric(label, value)
+        insight_charts(counts, tracks)
+    except Exception as error:
+        st.warning(f"Could not load the analysis summaries: {error}")
 
-/* ---------- Metrics ---------- */
+    vehicle_search(result_dir)
+    st.caption(f"{caption}: {result_dir}")
+    csv_download_buttons(result_dir, key_prefix)
 
-div[data-testid="stMetric"] {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 16px;
-}
 
-div[data-testid="stMetricLabel"] { color: var(--ink-soft); }
-div[data-testid="stMetricValue"] { color: var(--ink); }
+def themed_chart(data, horizontal=False, height=None):
+    """Draw existing chart data with colors that follow the selected theme."""
+    frame = data.reset_index()
+    frame.columns = ["label", "value"]
+    if horizontal:
+        chart = alt.Chart(frame).mark_bar(cornerRadiusEnd=4, size=16).encode(
+            y=alt.Y("label:N", sort=None, title=None),
+            x=alt.X("value:Q", title="Count"),
+            tooltip=["label", "value"],
+        )
+    else:
+        chart = alt.Chart(frame).mark_line().encode(
+            x=alt.X("label:Q", title="Frame"),
+            y=alt.Y("value:Q", title="Vehicles"),
+            tooltip=["label", "value"],
+        )
+    chart = (
+        chart.configure(background="transparent")
+        .configure_mark(color=theme["accent"])
+        .configure_axis(labelColor=theme["soft"], titleColor=theme["soft"],
+                        gridColor=theme["line"], domainColor=theme["line"],
+                        tickColor=theme["line"])
+        .configure_view(strokeWidth=0)
+    )
+    if height:
+        chart = chart.properties(height=height)
+    st.altair_chart(chart, width="stretch", theme=None)
 
-/* ---------- Buttons ---------- */
 
-.stButton > button {
-    background: var(--accent);
-    color: #FFFFFF;
-    border: 1px solid var(--accent);
-    border-radius: 9px;
-    min-height: 44px;
-    font-weight: 600;
-    font-family: 'IBM Plex Sans', 'Segoe UI', sans-serif;
-    transition: background 0.15s ease, box-shadow 0.15s ease;
-}
-
-.stButton > button:hover {
-    background: var(--accent-dark);
-    border-color: var(--accent-dark);
-    color: #FFFFFF;
-    box-shadow: 0 4px 12px rgba(11, 110, 153, 0.25);
-}
-
-.stButton > button:focus-visible {
-    outline: 3px solid rgba(11, 110, 153, 0.35);
-    outline-offset: 2px;
-}
-
-/* ---------- Uploader ---------- */
-
-[data-testid="stFileUploader"] section {
-    background: var(--surface);
-    border: 1.5px dashed #B6C2D1;
-    border-radius: 12px;
-}
-
-[data-testid="stFileUploader"] section:hover {
-    border-color: var(--accent);
-    background: var(--accent-tint);
-}
-
-/* ---------- Sidebar ---------- */
-
-.brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 2px;
-}
-
-.brand-mark {
-    width: 36px;
-    height: 36px;
-    border-radius: 9px;
-    background: var(--ink);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 18px;
-}
-
-.brand-name {
-    font-size: 17px;
-    font-weight: 700;
-    color: var(--ink);
-    line-height: 1.1;
-}
-
-.brand-tag {
-    font-size: 12.5px;
-    color: var(--ink-soft);
-    margin: 4px 0 0 46px;
-}
-
-.spec-row {
-    display: flex;
-    justify-content: space-between;
-    padding: 8px 0;
-    border-bottom: 1px solid var(--line);
-    font-size: 13.5px;
-}
-
-.spec-row span:first-child { color: var(--ink-soft); }
-.spec-row span:last-child { color: var(--ink); font-weight: 600; }
-
-hr { border-color: var(--line); }
-
-footer { visibility: hidden; }
-</style>
-""", unsafe_allow_html=True)
+st.button(
+    "☀️" if st.session_state.dark_mode else "🌙",
+    key="theme_toggle",
+    help="Light mode" if st.session_state.dark_mode else "Dark mode",
+    on_click=toggle_theme,
+)
 
 # ==========================================
 # SIDEBAR
@@ -1007,19 +1090,34 @@ with st.sidebar:
 
     st.divider()
 
+    nav_labels = {
+        "Dashboard": "⌂  Dashboard",
+        "Existing sequence or video": "▣  Existing Results",
+        "Upload New Video": "▶  Upload New Video",
+        "Upload Sequence Folder": "▤  Upload Sequence Folder",
+    }
     st.radio(
         "Navigation",
         PAGES,
-        key="page"
+        key="page",
+        format_func=lambda value: nav_labels[value],
     )
 
     st.divider()
 
     st.markdown("""
+    <div class="spec-card">
     <div class="spec-row"><span>Detection</span><span>YOLO11s</span></div>
     <div class="spec-row"><span>Tracking</span><span>BoT-SORT</span></div>
     <div class="spec-row"><span>Dataset</span><span>VisDrone2019</span></div>
+    </div>
     """, unsafe_allow_html=True)
+
+    with st.container(border=True, key="card_trails"):
+        st.toggle(
+            "Vehicle trails", value=True, key="show_trails",
+            help="Draw the path line behind each vehicle. Applies to new analyses.",
+        )
 
 page = st.session_state.page
 
@@ -1046,14 +1144,14 @@ st.markdown("""
 # DASHBOARD
 # ==========================================
 
-if page == "Dashboard":
+def dashboard_page():
 
     st.markdown(
         '<div class="section-heading">How it works</div>',
         unsafe_allow_html=True
     )
 
-    col1, col2, col3 = st.columns(3, gap="medium")
+    col1, col2, col3, col4 = st.columns(4, gap="medium")
 
     with col1:
         st.markdown("""
@@ -1080,6 +1178,17 @@ if page == "Dashboard":
     with col3:
         st.markdown("""
         <div class="feature-card">
+            <div class="feature-icon">📊</div>
+            <div class="feature-title">Traffic Analysis</div>
+            <div class="feature-description">
+                Vehicle counts, classes, track durations and path history.
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with col4:
+        st.markdown("""
+        <div class="feature-card">
             <div class="feature-icon">🚦</div>
             <div class="feature-title">Congestion monitoring</div>
             <div class="feature-description">
@@ -1097,11 +1206,12 @@ if page == "Dashboard":
         dashboard_data, missing_files = load_dashboard_data()
 
         if missing_files:
-            st.warning(
-                "Some result files are missing from the outputs folder: "
-                + ", ".join(missing_files)
+            st.info(
+                "No analysis results yet. Upload a video or a sequence folder, "
+                f"or copy your previous result files into: {OUTPUT_DIR}"
             )
         else:
+            st.caption(f"Showing results from: {find_dashboard_dir()}")
             tracks_data = dashboard_data["tracks"]
             counts_data = dashboard_data["counts"]
 
@@ -1130,37 +1240,37 @@ if page == "Dashboard":
             chart_col_1, chart_col_2 = st.columns(2, gap="large")
 
             with chart_col_1:
-                with st.container(border=True):
+                with card():
                     st.markdown("#### Congestion distribution")
                     congestion = (
                         counts_data["congestion_level"]
                         .value_counts()
                         .reindex(["Low", "Medium", "High"], fill_value=0)
                     )
-                    st.bar_chart(congestion, horizontal=True)
+                    themed_chart(congestion, horizontal=True)
                     st.caption(
                         "Number of frames in each congestion level."
                     )
 
             with chart_col_2:
-                with st.container(border=True):
+                with card():
                     st.markdown("#### Vehicle class distribution")
                     class_distribution = (
                         tracks_data["stable_class"]
                         .value_counts()
                         .sort_values(ascending=False)
                     )
-                    st.bar_chart(class_distribution, horizontal=True)
+                    themed_chart(class_distribution, horizontal=True)
                     st.caption("Number of unique tracked vehicles by stable class.")
 
-            with st.container(border=True):
+            with card():
                 st.markdown("#### Vehicles per frame")
                 frame_counts = (
                     counts_data[["frame", "vehicle_count"]]
                     .sort_values("frame")
                     .set_index("frame")
                 )
-                st.line_chart(frame_counts)
+                themed_chart(frame_counts)
                 st.caption("Vehicle count for each frame in the analyzed sequence.")
 
             st.markdown(
@@ -1181,43 +1291,49 @@ if page == "Dashboard":
         unsafe_allow_html=True
     )
 
-    col1, col2 = st.columns(2, gap="medium")
+    col1, col2, col3 = st.columns(3, gap="medium")
 
     with col1:
-        with st.container(border=True):
-            st.markdown("### Existing sequence or video")
-            st.write(
-                "Watch the analyzed drone sequence with detections "
-                "and tracks drawn on it."
+        with card():
+            st.markdown(
+                '<div class="start-title">Existing sequence or video</div>'
+                '<div class="start-text">Browse previously analyzed videos and image sequences.</div>',
+                unsafe_allow_html=True,
             )
             st.button(
-                "Open results",
-                key="existing_btn",
-                use_container_width=True,
-                on_click=go_to,
-                args=("Existing sequence or video",)
+                "Open results", key="existing_btn", width="stretch",
+                on_click=go_to, args=("Existing sequence or video",)
             )
 
     with col2:
-        with st.container(border=True):
-            st.markdown("### Upload new video")
-            st.write(
-                "Add a traffic video to run through the detection "
-                "and tracking pipeline."
+        with card():
+            st.markdown(
+                '<div class="start-title">Upload new video</div>'
+                '<div class="start-text">Upload a traffic video and start its analysis when ready.</div>',
+                unsafe_allow_html=True,
             )
             st.button(
-                "Upload video",
-                key="upload_btn",
-                use_container_width=True,
-                on_click=go_to,
-                args=("Upload New Video",)
+                "Upload video", key="upload_btn", width="stretch",
+                on_click=go_to, args=("Upload New Video",)
+            )
+
+    with col3:
+        with card():
+            st.markdown(
+                '<div class="start-title">Upload sequence folder</div>'
+                '<div class="start-text">Upload a folder of ordered drone frames, then run analysis manually.</div>',
+                unsafe_allow_html=True,
+            )
+            st.button(
+                "Upload sequence", key="upload_sequence_btn", width="stretch",
+                on_click=go_to, args=("Upload Sequence Folder",)
             )
 
 # ==========================================
 # EXISTING SEQUENCE
 # ==========================================
 
-elif page == "Existing sequence or video":
+def existing_page():
 
     st.markdown(
         '<div class="section-heading">Existing sequence or video</div>',
@@ -1229,46 +1345,14 @@ elif page == "Existing sequence or video":
         unsafe_allow_html=True
     )
 
-    # Uploading here is intentionally separate from the unchanged Upload New Video page.
-    # Select the complete image sequence folder in one operation.
-    uploaded_sequence_images = st.file_uploader(
-        "Upload Sequence Folder",
-        type=["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp"],
-        accept_multiple_files="directory",
-        key="existing_sequence_folder_uploader",
-        help="Select the complete sequence folder. Images are sorted by filename and analyzed with YOLO11s + BoT-SORT."
-    )
-
-    if uploaded_sequence_images:
-        digest_builder = hashlib.sha256()
-        for image_file in sorted(
-            uploaded_sequence_images,
-            key=lambda file: natural_sort_key(file.name),
-        ):
-            digest_builder.update(image_file.name.encode("utf-8", errors="ignore"))
-            digest_builder.update(image_file.getvalue())
-        uploaded_digest = digest_builder.hexdigest()
-        processed_digest = st.session_state.get("processed_sequence_digest")
-
-        st.caption(f"Selected images: {len(uploaded_sequence_images):,}")
-        if processed_digest != uploaded_digest:
-            try:
-                with st.spinner("Analyzing the image sequence. This may take a while..."):
-                    processed = process_uploaded_image_sequence(uploaded_sequence_images)
-                st.session_state["processed_sequence_digest"] = uploaded_digest
-                st.session_state["selected_sequence_label"] = (
-                    f'{processed["source_name"]} — {processed["result_dir"].name}'
-                )
-                st.success("Image sequence has been analyzed and added to saved sequences.")
-            except Exception as error:
-                st.error(f"Sequence analysis failed: {error}")
-                st.exception(error)
+    # This page is for browsing saved results only. New image folders are
+    # uploaded and explicitly analyzed on the dedicated Upload Sequence Folder page.
 
     saved_sequences = discover_saved_sequences()
 
     if saved_sequences:
         labels = list(saved_sequences.keys())
-        preferred_label = st.session_state.get("selected_sequence_label")
+        preferred_label = st.session_state.pop("selected_sequence_label", None)
         if preferred_label in labels:
             st.session_state["saved_sequence_selector"] = preferred_label
         elif st.session_state.get("saved_sequence_selector") not in labels:
@@ -1287,7 +1371,7 @@ elif page == "Existing sequence or video":
         st.video(str(selected_video))
 
         # Sequence details are displayed directly below the video.
-        with st.container(border=True):
+        with card():
             st.markdown("#### Sequence or video details")
             detail_cols = st.columns(4, gap="medium")
             detail_cols[0].markdown(
@@ -1298,81 +1382,94 @@ elif page == "Existing sequence or video":
             detail_cols[3].markdown("**Classification**\n\nMajority Voting")
 
         # Metrics and charts now span the full page width below the video.
-        try:
-            sequence_data, missing_files = load_sequence_metrics(selected_result_dir)
-            if missing_files:
-                st.warning(
-                    "Metrics are unavailable. Missing files: " + ", ".join(missing_files)
-                )
-            else:
-                sequence_tracks = sequence_data["tracks"]
-                sequence_counts = sequence_data["counts"]
-                sequence_points = sequence_data["tracking"]
-
-                st.markdown(
-                    '<div class="section-heading">Sequence or video metrics</div>',
-                    unsafe_allow_html=True
-                )
-                metric_cols = st.columns(5, gap="medium")
-                metric_cols[0].metric(
-                    "Tracked Vehicles",
-                    f'{sequence_tracks["track_id"].nunique():,}'
-                )
-                metric_cols[1].metric("Total Detections", f"{len(sequence_points):,}")
-                metric_cols[2].metric("Frames Analyzed", f"{len(sequence_counts):,}")
-                metric_cols[3].metric(
-                    "Average Vehicles / Frame",
-                    f'{sequence_counts["vehicle_count"].mean():.2f}'
-                )
-                metric_cols[4].metric(
-                    "Average Dwell Time",
-                    f'{sequence_tracks["track_duration_sec"].mean():.2f} s'
-                )
-
-                chart_cols = st.columns(2, gap="large")
-                with chart_cols[0]:
-                    with st.container(border=True):
-                        st.markdown("#### Traffic level distribution")
-                        traffic_distribution = (
-                            sequence_counts["congestion_level"]
-                            .value_counts()
-                            .reindex(["Low", "Medium", "High"], fill_value=0)
-                        )
-                        st.bar_chart(traffic_distribution, horizontal=True)
-
-                with chart_cols[1]:
-                    with st.container(border=True):
-                        st.markdown("#### Vehicle count per frame")
-                        frame_counts = (
-                            sequence_counts[["frame", "vehicle_count"]]
-                            .sort_values("frame")
-                            .set_index("frame")
-                        )
-                        st.line_chart(frame_counts)
-
-        except Exception as error:
-            st.warning(f"Sequence or video metrics are unavailable: {error}")
-
-        st.caption(f"Saved results: {selected_result_dir}")
+        show_results(selected_result_dir, "existing", "Saved results")
 
     else:
         st.info(
-            "No saved sequence was found. Upload a folder of images above to create the first analyzed sequence."
+            "No saved sequence was found yet. Use Upload Sequence Folder or Upload New Video to add an analysis."
         )
 
     st.button(
         "Back to dashboard",
         key="back_btn",
-        use_container_width=True,
+        width="stretch",
         on_click=go_to,
         args=("Dashboard",)
+    )
+
+# ==========================================
+# UPLOAD IMAGE SEQUENCE FOLDER
+# ==========================================
+
+def sequence_page():
+
+    st.markdown(
+        '<div class="section-heading">Upload sequence folder</div>',
+        unsafe_allow_html=True
+    )
+    st.markdown(
+        '<div class="section-note">Choose a folder containing image frames. The sequence will only be analyzed after you press Run Sequence Analysis.</div>',
+        unsafe_allow_html=True
+    )
+
+    uploader_version = st.session_state.get("sequence_uploader_version", 0)
+    sequence_uploader_key = f"sequence_folder_uploader_{uploader_version}"
+    uploaded_sequence_images = st.file_uploader(
+        "Choose sequence folder",
+        type=["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp"],
+        accept_multiple_files="directory",
+        key=sequence_uploader_key,
+        help="Select the complete folder of frames. Images are sorted naturally by filename.",
+    )
+
+    if uploaded_sequence_images:
+        st.success(f"Selected {len(uploaded_sequence_images):,} image frames.")
+        st.caption("The analysis will not start until you press the button below.")
+        if st.button(
+            "Run Sequence Analysis",
+            key=f"run_sequence_analysis_{uploader_version}",
+            type="primary",
+            width="stretch",
+        ):
+            st.session_state.pop("latest_sequence_analysis", None)
+            hide_old_content()
+            try:
+                with st.spinner("Analyzing the image sequence. This may take a while..."):
+                    processed = process_uploaded_image_sequence(uploaded_sequence_images)
+                st.session_state["latest_sequence_analysis"] = {
+                    "run_dir": str(processed["result_dir"]),
+                    "video_path": str(processed["video"]),
+                    "source_name": processed["source_name"],
+                }
+                st.session_state["selected_sequence_label"] = (
+                    f'{processed["source_name"]} — {processed["result_dir"].name}'
+                )
+                # A fresh widget key clears the previous folder selection so another
+                # sequence can be uploaded immediately on this same page.
+                st.session_state["sequence_uploader_version"] = uploader_version + 1
+                st.rerun()
+            except Exception as error:
+                st.error(f"Sequence analysis failed: {error}")
+                st.exception(error)
+
+    latest_sequence = st.session_state.get("latest_sequence_analysis")
+    if latest_sequence and Path(latest_sequence["video_path"]).exists():
+        result_video = Path(latest_sequence["video_path"])
+        result_dir = Path(latest_sequence["run_dir"])
+        st.markdown('<div class="section-heading">Sequence analysis results</div>', unsafe_allow_html=True)
+        st.video(str(result_video))
+        show_results(result_dir, "sequence", "Results saved in")
+
+    st.button(
+        "Back to dashboard", key="sequence_back_btn", width="stretch",
+        on_click=go_to, args=("Dashboard",)
     )
 
 # ==========================================
 # UPLOAD NEW VIDEO
 # ==========================================
 
-elif page == "Upload New Video":
+def video_page():
 
     st.markdown(
         '<div class="section-heading">New video analysis</div>',
@@ -1383,10 +1480,18 @@ elif page == "Upload New Video":
         unsafe_allow_html=True
     )
 
+    # A new key gives an empty uploader; saved results stay on disk.
+    st.session_state.setdefault("video_round", 0)
+    uploader_key = f"new_video_uploader_{st.session_state.video_round}"
+
+    finished_name = st.session_state.pop("finished_video_name", None)
+    if finished_name:
+        st.success(f"Analysis completed: {finished_name}. You can upload a new video.")
+
     uploaded_file = st.file_uploader(
         "Choose a video file",
         type=["mp4", "avi", "mov", "mkv"],
-        key="new_video_uploader"
+        key=uploader_key
     )
 
     if uploaded_file is not None:
@@ -1396,7 +1501,7 @@ elif page == "Upload New Video":
         if st.button(
             "Run vehicle analysis",
             key="run_new_video_analysis",
-            use_container_width=True,
+            width="stretch",
             type="primary",
         ):
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1408,28 +1513,37 @@ elif page == "Upload New Video":
             with open(input_video_path, "wb") as file:
                 file.write(uploaded_file.getbuffer())
 
+            st.session_state.pop("latest_video_analysis", None)
+            hide_old_content()
             progress = st.progress(0, text="Preparing video...")
             status = st.empty()
 
             try:
                 status.info("Loading YOLO11s and starting BoT-SORT tracking...")
-                result = analyze_uploaded_video(
-                    input_video_path,
-                    run_dir,
-                    progress,
-                    status,
-                )
+                try:
+                    result = analyze_uploaded_video(
+                        input_video_path,
+                        run_dir,
+                        progress,
+                        status,
+                    )
+                finally:
+                    remove_file(input_video_path)
                 st.session_state["latest_video_analysis"] = {
                     "run_dir": str(run_dir),
                     "video_path": str(result["video"]),
                     "source_name": uploaded_file.name,
                 }
                 progress.progress(1.0, text="Analysis completed.")
-                status.success("Video analysis completed successfully.")
+                st.session_state["finished_video_name"] = uploaded_file.name
 
             except Exception as error:
                 status.error(f"Analysis failed: {error}")
                 st.exception(error)
+            else:
+                # Empty the uploader for the next video; results stay below.
+                st.session_state.video_round += 1
+                st.rerun()
 
     latest = st.session_state.get("latest_video_analysis")
     if latest and Path(latest["video_path"]).exists():
@@ -1442,74 +1556,31 @@ elif page == "Upload New Video":
         )
         st.video(str(result_video))
 
-        try:
-            result_tracks = pd.read_csv(result_dir / "track_summary_stable.csv")
-            result_counts = pd.read_csv(result_dir / "vehicle_count_stable.csv")
-            result_points = pd.read_csv(result_dir / "tracking_points_stable.csv")
+        show_results(result_dir, "video", "Results saved in")
 
-            k1, k2, k3 = st.columns(3, gap="medium")
-            k1.metric("Tracked Vehicles", f"{result_tracks['track_id'].nunique():,}")
-            k2.metric("Total Detections", f"{len(result_points):,}")
-            k3.metric("Frames Analyzed", f"{len(result_counts):,}")
+    st.button(
+        "Back to dashboard", key="video_back_btn", width="stretch",
+        on_click=go_to, args=("Dashboard",)
+    )
 
-            k4, k5, k6 = st.columns(3, gap="medium")
-            k4.metric(
-                "Average Vehicles / Frame",
-                f"{result_counts['vehicle_count'].mean():.2f}"
-            )
-            k5.metric("Maximum Vehicles", f"{result_counts['vehicle_count'].max():,}")
-            k6.metric(
-                "Average Track Duration",
-                f"{result_tracks['track_duration_sec'].mean():.2f} s"
-            )
 
-            chart_left, chart_right = st.columns(2, gap="large")
-            with chart_left:
-                with st.container(border=True):
-                    st.markdown("#### Congestion distribution")
-                    congestion = (
-                        result_counts["congestion_level"]
-                        .value_counts()
-                        .reindex(["Low", "Medium", "High"], fill_value=0)
-                    )
-                    st.bar_chart(congestion, horizontal=True)
+PAGE_VIEWS = {
+    "Dashboard": dashboard_page,
+    "Existing sequence or video": existing_page,
+    "Upload Sequence Folder": sequence_page,
+    "Upload New Video": video_page,
+}
+PAGE_VIEWS[page]()
 
-            with chart_right:
-                with st.container(border=True):
-                    st.markdown("#### Vehicle class distribution")
-                    class_distribution = (
-                        result_tracks["stable_class"]
-                        .value_counts()
-                        .sort_values(ascending=False)
-                    )
-                    st.bar_chart(class_distribution, horizontal=True)
 
-            with st.container(border=True):
-                st.markdown("#### Vehicles per frame")
-                frame_counts = (
-                    result_counts[["frame", "vehicle_count"]]
-                    .sort_values("frame")
-                    .set_index("frame")
-                )
-                st.line_chart(frame_counts)
-
-            st.caption(f"Results saved in: {result_dir}")
-            for csv_name in [
-                "tracking_points_stable.csv",
-                "track_summary_stable.csv",
-                "path_history_stable.csv",
-                "vehicle_count_stable.csv",
-                "class_voting.csv",
-            ]:
-                csv_path = result_dir / csv_name
-                if csv_path.exists():
-                    st.download_button(
-                        f"Download {csv_name}",
-                        data=csv_path.read_bytes(),
-                        file_name=csv_name,
-                        mime="text/csv",
-                        key=f"download_{csv_name}",
-                    )
-        except Exception as error:
-            st.warning(f"Could not load the new analysis summaries: {error}")
-
+# Open every page from the top
+if st.session_state.get("last_page") != page:
+    st.session_state.last_page = page
+    st.session_state.scroll_count = st.session_state.get("scroll_count", 0) + 1
+    st.html(
+        f'''<script>
+        // {st.session_state.scroll_count}
+        document.querySelectorAll('[data-testid="stMain"]').forEach(el => el.scrollTo(0, 0));
+        </script>''',
+        unsafe_allow_javascript=True,
+    )
